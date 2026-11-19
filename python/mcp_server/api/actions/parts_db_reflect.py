@@ -1,6 +1,6 @@
 """
-Parts database checks for the live writers that touch articles, without
-`using Eplan.EplApi.MasterData;` (EPLAN 2.9 and later).
+Parts database scripts without `using Eplan.EplApi.MasterData;` (EPLAN 2.9
+and later): the parts_db_* tools and the checks of the live article writers.
 
 EPLAN 2.9's script compiler does not reference the MasterData assembly, so a
 script that names MDPartsManagement / MDPart statically fails with CS0234
@@ -21,8 +21,11 @@ live_props.live_add_function_articles and live_copy.live_remove_function_article
     article_in_db(part_nr, ...)  True / False when the database answered,
         None when it could not tell.
 
-The parts_db_* tools in scripted.py are unchanged; this module does not
-replace them.
+The parts_db_* tools in scripted.py (query, count, get_part, create, update,
+list_product_groups) build their C# here (query_script, count_script,
+get_part_script(details=True), create_script, update_script,
+product_groups_script) and run parts_db_guard first; parameters and result
+shape are upstream's, plus the optional allow_unverified_db.
 """
 
 import os
@@ -186,6 +189,39 @@ _HELPERS = r'''
         return (IEnumerable)v;
     }
 
+    // Exact PartNr match: MDPartsDatabase.GetPart(string) when it exists,
+    // else a walk over Parts (as upstream's FirstOrDefault did).
+    static object FindPart(object db, string wanted)
+    {
+        object part = null;
+        MethodInfo getPart = db.GetType().GetMethod("GetPart", new Type[] { typeof(string) });
+        if (getPart != null)
+        {
+            try { part = getPart.Invoke(db, new object[] { wanted }); } catch { part = null; }
+        }
+        if (part != null) return part;
+        foreach (object p in PartsOf(db))
+        {
+            if (p == null) continue;
+            PropertyInfo pn = FindUnambiguous(p.GetType(), "PartNr");
+            if (pn != null && Str(pn.GetValue(p, null)) == wanted) return p;
+        }
+        return null;
+    }
+
+    static string MethodNames(Type t, string name)
+    {
+        List<string> sigs = new List<string>();
+        foreach (MethodInfo m in t.GetMethods())
+        {
+            if (m.Name != name) continue;
+            List<string> ps = new List<string>();
+            foreach (ParameterInfo p in m.GetParameters()) ps.Add(p.ParameterType.Name);
+            sigs.Add(name + "(" + string.Join(", ", ps.ToArray()) + ")");
+        }
+        return sigs.Count == 0 ? "No " + name + " at all." : "Has: " + string.Join("; ", sigs.ToArray());
+    }
+
     // Substring filter on a MEMBER of MDPart (as the old LINQ .Where did).
     static bool PassesFilter(object part, string filterProp, string filterValue)
     {
@@ -240,7 +276,113 @@ _GET_PART_FIELDS = (
 )
 
 
-def get_part_script(part_number):
+# Upstream's parts_db_get_part extras: every FILLED record property by its raw
+# name, and one dict per function template position. Already reflection-only
+# upstream except for the typed `part.Properties`; every value is flattened
+# with Str() before it goes into results.
+_GET_PART_DETAILS = r'''
+                var filled = new Dictionary<string, object>();
+                PropertyInfo plp = FindUnambiguous(part.GetType(), "Properties");
+                object props = plp == null ? null : plp.GetValue(part, null);
+                if (props != null)
+                {
+                    foreach (PropertyInfo pi in props.GetType().GetProperties())
+                    {
+                        if (pi.GetIndexParameters().Length > 0) continue;
+                        string pn = pi.Name;
+                        if (!(pn.StartsWith("ARTICLE_") || pn.StartsWith("PART_"))) continue;
+                        try
+                        {
+                            object v = pi.GetValue(props, null);
+                            if (v == null) continue;
+                            bool empty = false;
+                            try { PropertyInfo ie = v.GetType().GetProperty("IsEmpty", Type.EmptyTypes); if (ie != null) empty = (bool)ie.GetValue(v, null); } catch { }
+                            if (empty) continue;
+                            string sv = Str(v);
+                            if (sv == "") continue;
+                            filled[pn] = sv;
+                        }
+                        catch { }
+                    }
+                }
+                partDict["Properties"] = filled;
+
+                // Function templates: what the part becomes when placed
+                // (PLC card channels, terminal levels, coil + contacts).
+                var templates = new List<Dictionary<string, object>>();
+                try
+                {
+                    PropertyInfo ftp = part.GetType().GetProperty("FunctionTemplatePositions", Type.EmptyTypes);
+                    object fts = ftp == null ? null : ftp.GetValue(part, null);
+                    if (fts != null)
+                    {
+                        foreach (object t in (IEnumerable)fts)
+                        {
+                            if (t == null) continue;
+                            var td = new Dictionary<string, object>();
+                            td["Kind"] = t.GetType().Name;
+                            string[] tmembers = new string[] {
+                                "FunctionDefinitionCategory", "FunctionDefinitionGroup",
+                                "FunctionDefinitionId", "ConnectionPointDesignation",
+                                "ConnectionPointDescription", "ChannelDesignation",
+                                "SignalRange", "BusSystemKind", "PlcBusInterfaceName",
+                                "PlugDeviceTag", "PlcSubdeviceIndex", "TemplateGroup",
+                                "AdditionalDescription", "Symbol", "SymbolMacro",
+                                "ConnectionPointCrossSection", "IsRelevantToSafety",
+                                "IsIntrinsicallySafe", "FunctionDefinition", "Description" };
+                            foreach (string mn in tmembers)
+                            {
+                                try
+                                {
+                                    PropertyInfo mpi = t.GetType().GetProperty(mn, Type.EmptyTypes);
+                                    if (mpi == null) continue;
+                                    object v = mpi.GetValue(t, null);
+                                    if (v == null) continue;
+                                    string sv = Str(v);
+                                    if (sv == "" || sv.StartsWith("Eplan.")) continue;
+                                    td[mn] = sv;
+                                }
+                                catch { }
+                            }
+                            try
+                            {
+                                PropertyInfo tpp = t.GetType().GetProperty("Properties", Type.EmptyTypes);
+                                object tprops = tpp == null ? null : tpp.GetValue(t, null);
+                                if (tprops != null)
+                                    foreach (PropertyInfo pi in tprops.GetType().GetProperties())
+                                    {
+                                        if (pi.GetIndexParameters().Length > 0 || !pi.Name.StartsWith("FUNC")) continue;
+                                        try
+                                        {
+                                            object v = pi.GetValue(tprops, null);
+                                            if (v == null) continue;
+                                            bool empty = false;
+                                            try { PropertyInfo ie = v.GetType().GetProperty("IsEmpty", Type.EmptyTypes); if (ie != null) empty = (bool)ie.GetValue(v, null); } catch { }
+                                            if (empty) continue;
+                                            string sv = Str(v);
+                                            if (sv == "" || sv.StartsWith("Eplan.")) continue;
+                                            td[pi.Name] = sv;
+                                        }
+                                        catch { }
+                                    }
+                            }
+                            catch { }
+                            templates.Add(td);
+                        }
+                    }
+                }
+                catch (Exception tex) { partDict["FunctionTemplatesError"] = Flatten(tex); }
+                partDict["FunctionTemplates"] = templates;
+'''
+
+
+def get_part_script(part_number, details=False):
+    """C# for one part by exact PartNr.
+
+    details=False: the ten fixed fields only (the live writers' article check).
+    details=True: plus upstream's "Properties" and "FunctionTemplates"
+    (parts_db_get_part).
+    """
     keys = ", ".join('"%s"' % k for k, _ in _GET_PART_FIELDS)
     srcs = ", ".join('"%s"' % s for _, s in _GET_PART_FIELDS)
     body = '''        object db = null;
@@ -250,21 +392,7 @@ def get_part_script(part_number):
             string[] outKeys = new string[] { %s };
             string[] srcNames = new string[] { %s };
             db = OpenDb();
-            object part = null;
-            MethodInfo getPart = db.GetType().GetMethod("GetPart", new Type[] { typeof(string) });
-            if (getPart != null)
-            {
-                try { part = getPart.Invoke(db, new object[] { wanted }); } catch { part = null; }
-            }
-            if (part == null)
-            {
-                foreach (object p in PartsOf(db))
-                {
-                    if (p == null) continue;
-                    PropertyInfo pn = FindUnambiguous(p.GetType(), "PartNr");
-                    if (pn != null && Str(pn.GetValue(p, null)) == wanted) { part = p; break; }
-                }
-            }
+            object part = FindPart(db, wanted);
             if (part != null)
             {
                 var partDict = new Dictionary<string, object>();
@@ -273,6 +401,7 @@ def get_part_script(part_number):
                     try { partDict[outKeys[i]] = ReadPartProperty(part, srcNames[i]); }
                     catch (Exception exProp) { partDict[outKeys[i]] = "<error: " + exProp.GetType().Name + ">"; }
                 }
+%s
                 results["success"] = true;
                 results["found"] = true;
                 results["part"] = partDict;
@@ -289,8 +418,275 @@ def get_part_script(part_number):
             results["error"] = Flatten(ex);
         }
         finally { if (db != null) CloseDb(db); }
-''' % (cs_escape(part_number), keys, srcs)
+''' % (cs_escape(part_number), keys, srcs, _GET_PART_DETAILS if details else "")
     return _wrap("PartsGet", body)
+
+
+
+# =============================================================================
+# the parts_db_* tools (scripted.py) - same parameters and result shape as
+# upstream, with MDPartsManagement / MDPart / MDPropertyValue and the
+# MDPartsDatabaseItem enums resolved at RUN time (compiles on EPLAN 2.9)
+# =============================================================================
+
+def _filter_literals(filter_property, filter_value):
+    if filter_property and filter_value:
+        return cs_escape(filter_property), cs_escape(filter_value)
+    return "", ""
+
+
+def query_script(filter_property, filter_value, return_properties, limit):
+    """C# for parts_db_query. filter_property is validated by the caller."""
+    fp, fv = _filter_literals(filter_property, filter_value)
+    props_array = ", ".join('"%s"' % cs_escape(p) for p in return_properties)
+    body = '''        var partsList = new List<Dictionary<string, object>>();
+        object db = null;
+        try
+        {
+            int limit = %d;
+            string filterProp = "%s";
+            string filterValue = "%s";
+            string[] propsToGet = new string[] { %s };
+            db = OpenDb();
+            foreach (object part in PartsOf(db))
+            {
+                if (part == null) continue;
+                if (partsList.Count >= limit) break;
+                if (!PassesFilter(part, filterProp, filterValue)) continue;
+                var partDict = new Dictionary<string, object>();
+                foreach (var propName in propsToGet)
+                {
+                    // Say WHY a property is missing instead of emitting "".
+                    try { partDict[propName] = ReadPartProperty(part, propName); }
+                    catch (Exception exProp) { partDict[propName] = "<error: " + exProp.GetType().Name + ">"; }
+                }
+                partsList.Add(partDict);
+            }
+            results["success"] = true;
+            results["count"] = partsList.Count;
+            results["parts"] = partsList;
+        }
+        catch (Exception ex)
+        {
+            results["success"] = false;
+            results["error"] = Flatten(ex);
+        }
+        finally { if (db != null) CloseDb(db); }
+''' % (int(limit), fp, fv, props_array)
+    return _wrap("PartsQuery", body)
+
+
+def count_script(filter_property, filter_value):
+    """C# for parts_db_count. filter_property is validated by the caller."""
+    fp, fv = _filter_literals(filter_property, filter_value)
+    body = '''        object db = null;
+        try
+        {
+            string filterProp = "%s";
+            string filterValue = "%s";
+            int count = 0;
+            db = OpenDb();
+            foreach (object part in PartsOf(db))
+            {
+                if (part == null) continue;
+                if (PassesFilter(part, filterProp, filterValue)) count++;
+            }
+            results["success"] = true;
+            results["count"] = count;
+        }
+        catch (Exception ex)
+        {
+            results["success"] = false;
+            results["error"] = Flatten(ex);
+        }
+        finally { if (db != null) CloseDb(db); }
+''' % (fp, fv)
+    return _wrap("PartsCount", body)
+
+
+def product_groups_script():
+    """C# for parts_db_list_product_groups (the MDPartsDatabaseItem enums)."""
+    body = '''        try
+        {
+            string itemType = "Eplan.EplApi.MasterData.MDPartsDatabaseItem+Enums+";
+            results["productGroups"] = new List<string>(Enum.GetNames(FindMdType(itemType + "ProductGroup")));
+            results["productSubGroups"] = new List<string>(Enum.GetNames(FindMdType(itemType + "ProductSubGroup")));
+            results["productTopGroups"] = new List<string>(Enum.GetNames(FindMdType(itemType + "ProductTopGroup")));
+            results["success"] = true;
+        }
+        catch (Exception ex)
+        {
+            results["success"] = false;
+            results["error"] = Flatten(ex);
+        }
+'''
+    return _wrap("PartsGroups", body)
+
+
+# Write helpers for parts_db_create / parts_db_update. Same lookup and the same
+# MDPropertyValue rule as upstream's write helper (the setter takes an
+# MDPropertyValue, which has only a default constructor; the string conversion
+# that works in source is compile-time only), but the value type is taken from
+# the property itself instead of being named at compile time.
+_WRITE_HELPERS = r'''
+    static PropertyInfo FindWritable(Type t, string name)
+    {
+        BindingFlags bf = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+        Type cur = t;
+        while (cur != null)
+        {
+            PropertyInfo pi = null;
+            try { pi = cur.GetProperty(name, bf, null, null, Type.EmptyTypes, null); } catch { }
+            if (pi != null && pi.CanWrite) return pi;
+            cur = cur.BaseType;
+        }
+        return null;
+    }
+
+    static object PropListOf(object part)
+    {
+        // Most-derived "Properties" = MDPartsDatabaseItemPropertyList.
+        PropertyInfo plp = FindUnambiguous(part.GetType(), "Properties");
+        object pl = plp == null ? null : plp.GetValue(part, null);
+        if (pl == null) throw new Exception(part.GetType().Name + " has no readable Properties.");
+        return pl;
+    }
+
+    // Returns null on success, else why it failed.
+    static string WriteProp(object propList, string name, string value)
+    {
+        PropertyInfo pi = FindWritable(propList.GetType(), name);
+        if (pi == null) return "no writable property '" + name + "' on the property list";
+        if (pi.PropertyType == typeof(string)) { pi.SetValue(propList, value, null); return null; }
+        Type pvType = pi.PropertyType;
+        if (pvType.IsAbstract || pvType.IsInterface || pvType == typeof(object))
+            pvType = FindMdType("Eplan.EplApi.MasterData.MDPropertyValue");
+        object pv = Activator.CreateInstance(pvType);
+        MethodInfo set = pvType.GetMethod("Set", new Type[] { typeof(string) });
+        if (set == null) return "value type " + pvType.FullName + " has no Set(string)";
+        try { set.Invoke(pv, new object[] { value }); }
+        catch (TargetInvocationException tie) { return "Set: " + Flatten(tie.InnerException); }
+        try { pi.SetValue(propList, pv, null); }
+        catch (TargetInvocationException tie) { return Flatten(tie.InnerException); }
+        return null;
+    }
+
+    static string ReadBack(object propList, string name)
+    {
+        PropertyInfo back = FindWritable(propList.GetType(), name);
+        if (back == null) back = FindUnambiguous(propList.GetType(), name);
+        return back == null ? "" : Str(back.GetValue(propList, null));
+    }
+'''
+
+
+def _wrap_write(cls_prefix, run_body):
+    return (_HEAD + cls_prefix + "_" + uuid.uuid4().hex[:6] + "\n{" + _HELPERS + _WRITE_HELPERS +
+            "\n    [Start]\n    public void Run()\n    {\n"
+            "        var results = new Dictionary<string, object>();\n" +
+            run_body + _TAIL)
+
+
+def create_script(part_number, items):
+    """C# for parts_db_create. items: [(resolved property name, value)].
+
+    Names and values go into parallel string arrays (each cs_escape'd) and
+    are applied at run time - never minted into identifiers.
+    """
+    pn = cs_escape(part_number)
+    names_array = ", ".join('"%s"' % cs_escape(name) for name, _ in items)
+    values_array = ", ".join('"%s"' % cs_escape(value) for _, value in items)
+    body = '''        var setProps = new List<string>();
+        var failedProps = new List<string>();
+        string[] propNames = new string[] { %s };
+        string[] propValues = new string[] { %s };
+        object db = null;
+        try
+        {
+            string wanted = "%s";
+            db = OpenDb();
+            if (FindPart(db, wanted) != null)
+            {
+                results["success"] = false;
+                results["error"] = "Part already exists: " + wanted + " (use parts_db_update)";
+            }
+            else
+            {
+                MethodInfo add = db.GetType().GetMethod("AddPart", new Type[] { typeof(string) });
+                if (add == null) throw new Exception("MDPartsDatabase has no AddPart(string). " + MethodNames(db.GetType(), "AddPart"));
+                object part;
+                try { part = add.Invoke(db, new object[] { wanted }); }
+                catch (TargetInvocationException tie) { throw new Exception("AddPart: " + Flatten(tie.InnerException)); }
+                if (part == null) throw new Exception("AddPart returned null.");
+                object pl = PropListOf(part);
+                for (int i = 0; i < propNames.Length; i++)
+                {
+                    try
+                    {
+                        string why = WriteProp(pl, propNames[i], propValues[i]);
+                        if (why == null) setProps.Add(propNames[i]);
+                        else failedProps.Add(propNames[i] + ": " + why);
+                    }
+                    catch (Exception ep) { failedProps.Add(propNames[i] + ": " + Flatten(ep)); }
+                }
+                results["success"] = true;
+                results["created"] = wanted;
+                results["propertiesSet"] = setProps;
+                if (failedProps.Count > 0) results["propertiesFailed"] = failedProps;
+            }
+        }
+        catch (Exception ex)
+        {
+            results["success"] = false;
+            results["error"] = Flatten(ex);
+        }
+        finally { if (db != null) CloseDb(db); }
+''' % (names_array, values_array, pn)
+    return _wrap_write("PartsCreate", body)
+
+
+def update_script(part_number, property_name, property_value):
+    """C# for parts_db_update. property_name is already alias-resolved."""
+    body = '''        object db = null;
+        try
+        {
+            string wanted = "%s";
+            string propName = "%s";
+            string propValue = "%s";
+            db = OpenDb();
+            object part = FindPart(db, wanted);
+            if (part != null)
+            {
+                object pl = PropListOf(part);
+                string why = WriteProp(pl, propName, propValue);
+                if (why == null)
+                {
+                    // Read it straight back, so a caller never has to trust
+                    // that the write landed.
+                    results["success"] = true;
+                    results["updated"] = true;
+                    results["value"] = ReadBack(pl, propName);
+                }
+                else
+                {
+                    results["success"] = false;
+                    results["error"] = propName + ": " + why;
+                }
+            }
+            else
+            {
+                results["success"] = false;
+                results["error"] = "Part not found: " + wanted;
+            }
+        }
+        catch (Exception ex)
+        {
+            results["success"] = false;
+            results["error"] = Flatten(ex);
+        }
+        finally { if (db != null) CloseDb(db); }
+''' % (cs_escape(part_number), cs_escape(property_name), cs_escape(property_value))
+    return _wrap_write("PartsUpdate", body)
 
 
 # =============================================================================

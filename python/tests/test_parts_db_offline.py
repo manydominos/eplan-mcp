@@ -58,11 +58,12 @@ def test_get_part_does_not_reference_the_nonexistent_producttopgroup(capture):
     """
     scripted.parts_db_get_part("X")
     cs = capture["cs"]
-    assert "part.ProductTopGroup" not in cs, (
+    assert "ProductTopGroup" not in cs.replace("Enums+ProductTopGroup", ""), (
         "MDPart.ProductTopGroup does not exist; this is the CS1061 that made "
         "the tool return only timeouts"
     )
-    assert "part.GenericProductGroup" in cs
+    # members are read by reflection, by name
+    assert '"GenericProductGroup"' in cs
 
 
 def test_get_part_stringifies_every_value_before_serialising(capture):
@@ -78,10 +79,13 @@ def test_get_part_stringifies_every_value_before_serialising(capture):
         "these ARTICLE_* values reach the results dict as EPLAN objects rather "
         "than strings, which hangs the JSON serialiser: %s" % raw
     )
+    # every fixed field goes through ReadPartProperty, which returns Str(...)
+    assert "partDict[outKeys[i]] = ReadPartProperty(part, srcNames[i]);" in cs
+    assert "return Str(listProp.GetValue(pl, null));" in cs
     for member in ("ARTICLE_PARTNR", "ARTICLE_DESCR1", "ARTICLE_MANUFACTURER"):
-        assert "Str(props.%s)" % member in cs, (
-            "%s must be flattened with Str() before it is stored" % member
-        )
+        assert '"%s"' % member in cs, "%s must be read" % member
+    # and so does every filled record property / template member
+    assert "filled[pn] = sv;" in cs and "string sv = Str(v);" in cs
 
 
 def test_get_part_defines_the_str_helper_it_uses(capture):
@@ -125,7 +129,7 @@ def test_query_does_not_look_defaults_up_on_the_property_list(capture):
 def test_query_resolves_against_mdpart_first_then_the_property_list(capture):
     scripted.parts_db_query(limit=5)
     cs = capture["cs"]
-    assert "FindUnambiguous(typeof(MDPart), propName)" in cs
+    assert "FindUnambiguous(part.GetType(), propName)" in cs  # no typeof(MDPart)
     assert "FindUnambiguous(pl.GetType(), articleName)" in cs
 
 
@@ -184,3 +188,103 @@ def test_query_declares_reflection_namespace(capture):
     """The helper uses PropertyInfo/BindingFlags, so the using must be there."""
     scripted.parts_db_query(limit=1)
     assert "using System.Reflection;" in capture["cs"]
+
+
+def test_get_part_keeps_upstreams_properties_and_function_templates(capture):
+    """Upstream's extension of parts_db_get_part: every filled ARTICLE_* /
+    PART_* record property and one dict per function template position."""
+    scripted.parts_db_get_part("X")
+    cs = capture["cs"]
+    assert 'partDict["Properties"] = filled;' in cs
+    assert 'partDict["FunctionTemplates"] = templates;' in cs
+    assert '"FunctionTemplatePositions"' in cs
+    assert 'pn.StartsWith("ARTICLE_") || pn.StartsWith("PART_")' in cs
+    for member in ("ChannelDesignation", "SignalRange", "PlcBusInterfaceName"):
+        assert '"%s"' % member in cs
+
+
+def test_live_writers_article_check_stays_lean():
+    """The live writers only need found true / false: no record dump."""
+    from api.actions import parts_db_reflect
+    cs = parts_db_reflect.get_part_script("X")
+    assert "FunctionTemplatePositions" not in cs
+    assert '"found"' in cs
+
+
+# ---------------------------------------------------------------------------
+# No compile-time reference to Eplan.EplApi.MasterData (CS0234 on EPLAN 2.9)
+# ---------------------------------------------------------------------------
+
+ALL_PARTS_DB_CALLS = [
+    lambda: scripted.parts_db_query(limit=5),
+    lambda: scripted.parts_db_query(filter_property="PartNr", filter_value="SIE", limit=5),
+    lambda: scripted.parts_db_count(),
+    lambda: scripted.parts_db_count(filter_property="PartNr", filter_value="SIE"),
+    lambda: scripted.parts_db_get_part("SIE.6ES7131-6BF01-0BA0"),
+    lambda: scripted.parts_db_create("PN-1", {"ARTICLE_DESCR1": "x"}),
+    lambda: scripted.parts_db_update("PN-1", "ARTICLE_DESCR1", "x"),
+    lambda: scripted.parts_db_list_product_groups(),
+]
+ALL_PARTS_DB_IDS = ["query", "query_filtered", "count", "count_filtered", "get_part",
+                    "create", "update", "groups"]
+
+
+@pytest.mark.parametrize("call", ALL_PARTS_DB_CALLS, ids=ALL_PARTS_DB_IDS)
+def test_scripts_do_not_reference_masterdata_at_compile_time(capture, call):
+    call()
+    cs = capture["cs"]
+    assert "using Eplan.EplApi.MasterData" not in cs
+    assert "MDPartsManagement()" not in cs, "no statically typed constructor"
+    assert "new MDPropertyValue" not in cs
+    assert "MDPart part" not in cs and "(MDPart)" not in cs and "typeof(MD" not in cs
+    assert 'FindMdType("Eplan.EplApi.MasterData.' in cs
+    assert '"Eplan.EplApi.MasterDatau"' in cs, "2.9 assembly name must be a load candidate"
+    assert "Newtonsoft.Json.JsonConvert.SerializeObject(results)" in cs
+
+
+@pytest.mark.parametrize("call", ALL_PARTS_DB_CALLS, ids=ALL_PARTS_DB_IDS)
+def test_scripts_compile_as_portable_on_29(capture, call):
+    """EPLAN 2.9 has no Newtonsoft in the script compiler: cs_json must convert."""
+    from cs_json import prepare_script
+    call()
+    out = prepare_script(capture["cs"], "2.9")
+    assert "Newtonsoft" not in out
+    assert "_McpJson(results)" in out
+
+
+@pytest.mark.parametrize("call", ALL_PARTS_DB_CALLS[:7], ids=ALL_PARTS_DB_IDS[:7])
+def test_scripts_close_the_database(capture, call):
+    call()
+    assert "finally { if (db != null) CloseDb(db); }" in capture["cs"]
+
+
+def test_query_filter_property_checked_at_runtime(capture):
+    scripted.parts_db_query(filter_property="PartNr", filter_value="SIE", limit=3)
+    cs = capture["cs"]
+    assert 'string filterProp = "PartNr";' in cs
+    assert 'string filterValue = "SIE";' in cs
+    assert "int limit = 3;" in cs
+
+
+def test_create_reports_an_existing_part_and_calls_addpart_by_reflection(capture):
+    scripted.parts_db_create("PN-1", {"Manufacturer": "ACME"})
+    cs = capture["cs"]
+    assert '"Part already exists: " + wanted + " (use parts_db_update)"' in cs
+    assert 'GetMethod("AddPart", new Type[] { typeof(string) })' in cs
+    assert 'results["propertiesSet"] = setProps;' in cs
+    assert 'string[] propNames = new string[] { "ARTICLE_MANUFACTURER" };' in cs
+
+
+def test_update_reads_the_value_back(capture):
+    scripted.parts_db_update("PN-1", "ARTICLE_DESCR1", "x")
+    cs = capture["cs"]
+    assert 'results["value"] = ReadBack(pl, propName);' in cs
+    assert '"Part not found: " + wanted' in cs
+
+
+def test_product_groups_resolve_the_enums_by_name(capture):
+    scripted.parts_db_list_product_groups()
+    cs = capture["cs"]
+    assert '"Eplan.EplApi.MasterData.MDPartsDatabaseItem+Enums+"' in cs
+    for key in ("productGroups", "productSubGroups", "productTopGroups"):
+        assert 'results["%s"]' % key in cs

@@ -392,7 +392,12 @@ All of these exist as `eplan_*` tools:
 - **Scripted advanced APIs (run as C#):** direct **parts database** queries
   (`parts_db_*`; `eplan_parts_db_get_part` also returns every filled record
   property - ARTICLE_NOTE with the manufacturer's technical text, voltages,
-  pressure, PLC station type - and the function templates), **typed settings** get/set
+  pressure, PLC station type - and the function templates; the MasterData types
+  are resolved at run time, so they also run on EPLAN 2.9, and the configured
+  parts database is checked first without opening it - an Access database
+  without the 64-bit ACE provider is refused instead of blocking EPLAN with a
+  modal dialog, `allow_unverified_db` tries one the check cannot classify),
+  **typed settings** get/set
   (`settings_get/set_string|bool|int|double`), **PathMap** variable substitution,
   and `execute_custom_script` to run arbitrary C# inside EPLAN.
 - **Live DataModel (read/edit the open project via reflection):**

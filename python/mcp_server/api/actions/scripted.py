@@ -74,9 +74,9 @@ def _ensure_dirs():
 
 
 # Friendly names mapped to the real parts-DB property, for the WRITE path.
-# Reads resolve these inside the generated C# (upstream's FriendlyToArticle);
-# create/update have no such helper, so they resolve here. Kept in step with
-# that map, plus a few extra spellings. Anything unlisted passes through, so
+# Reads resolve these inside the generated C# (parts_db_reflect's
+# FriendlyToArticle); create/update have no such helper, so they resolve
+# here. Kept in step with that map, plus a few extra spellings. Anything unlisted passes through, so
 # raw ARTICLE_* names keep working.
 _PARTS_PROP_ALIASES = {
     "Description1": "ARTICLE_DESCR1",
@@ -96,45 +96,6 @@ _PARTS_PROP_ALIASES = {
 def _resolve_prop_name(name: str) -> str:
     """Map a friendly property name to its parts-DB name; pass others through."""
     return _PARTS_PROP_ALIASES.get(name, name)
-
-
-# C# 5 write helper for the parts property list, injected into the create and
-# update scripts. Mirrors upstream's FindUnambiguous for the lookup, and adds
-# the part upstream's write path is missing: the setter takes an
-# MDPropertyValue, and MDPropertyValue has ONLY a default constructor - the
-# string -> MDPropertyValue conversion that works in source is compile-time
-# only, invisible to SetValue, which throws ArgumentException on a bare
-# string. Braces are single: this is interpolated, not re-scanned.
-_PARTS_WRITE_HELPER_CS = """
-    static PropertyInfo FindWritable(Type t, string name)
-    {
-        BindingFlags bf = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
-        Type cur = t;
-        while (cur != null)
-        {
-            PropertyInfo pi = null;
-            // Every ARTICLE_* member is declared twice - once parameterless,
-            // once taking an int index - so a bare GetProperty(name) throws
-            // AmbiguousMatchException for all of them. Type.EmptyTypes pins
-            // the non-indexed overload.
-            try { pi = cur.GetProperty(name, bf, null, null, Type.EmptyTypes, null); } catch { }
-            if (pi != null && pi.CanWrite) return pi;
-            cur = cur.BaseType;
-        }
-        return null;
-    }
-
-    // Returns null on success, else why it failed.
-    static string WriteProp(object propList, string name, string value)
-    {
-        PropertyInfo pi = FindWritable(propList.GetType(), name);
-        if (pi == null) return "no writable property '" + name + "' on the property list";
-        var pv = new MDPropertyValue();
-        pv.Set(value);
-        pi.SetValue(propList, pv, null);
-        return null;
-    }
-"""
 
 
 def _preserve_failed_script(script_path: str):
@@ -518,16 +479,39 @@ def _execute_script(script_content: str, timeout: float = 30.0, label: str = Non
 # =============================================================================
 
 
+# EPLAN 2.9's script compiler does not reference Eplan.EplApi.MasterData, so a
+# `using` of it (and every statically typed MDPartsManagement / MDPart /
+# MDPropertyValue / MDPartsDatabaseItem.Enums use) failed with CS0234 - which
+# the caller only ever saw as a timeout. The C# for every parts_db_* tool is
+# built in parts_db_reflect, where those types are resolved at RUN time; it
+# compiles on 2.9 and on newer versions alike.
+#
+# On EPLAN 2.9 64-bit without 64-bit Office/ACE, OpenDatabase() makes EPLAN
+# show the MODAL "...ESS_part001.mdb database cannot be opened. Microsoft
+# Office 64 bits is required..." and blocks. Every parts_db_* tool therefore
+# first runs parts_db_reflect.parts_db_guard: it asks EPLAN which database is
+# configured and whether its provider is registered (never opening it) and
+# refuses when the database cannot be opened.
+
+
+def _parts_db_guard(allow_unverified_db: bool = False):
+    """None = go ahead; otherwise the refusal to return instead of opening the DB."""
+    from . import parts_db_reflect
+    return parts_db_reflect.parts_db_guard(allow_unverified_db)
+
+
 def parts_db_query(
     filter_property: str = None,
     filter_value: str = None,
     return_properties: List[str] = None,
     limit: int = 100,
+    allow_unverified_db: bool = False,
 ) -> dict:
     """
     Query parts from the EPLAN parts database.
 
-    Uses MDPartsManagement API for direct database access.
+    Uses the MDPartsManagement API for direct database access, resolved by
+    runtime reflection, so the script also compiles on EPLAN 2.9.
 
     Property names come from two different places, and asking for one from the
     wrong place used to yield an empty string:
@@ -547,13 +531,20 @@ def parts_db_query(
     Args:
         filter_property: Property to filter on. Must be a member of MDPart -
             e.g. "PartNr", "ProductSubGroup", "Variant" - because the filter is
-            a LINQ expression over the part object, not over its property list.
+            applied to the part object, not to its property list.
             "Manufacturer" does NOT work here (it is a property-list field);
             filter on PartNr and inspect the result instead.
         filter_value: Value to match (substring, case-sensitive).
         return_properties: List of properties to return (default: PartNr,
             Description1, Manufacturer, ProductGroup, ProductSubGroup).
         limit: Maximum number of parts to return
+        allow_unverified_db: Before the database is opened, the configured
+            parts database and its provider are checked WITHOUT opening it. An
+            Access database (.mdb/.accdb) without a 64-bit Microsoft Access
+            Database Engine (ACE OLEDB 12.0/16.0) is always refused
+            (errorType PARTS_DB_UNAVAILABLE) - EPLAN would show a modal dialog
+            and block. If the check cannot decide (PARTS_DB_UNVERIFIED), True
+            tries anyway. Default False.
 
     Returns:
         dict with parts list and count
@@ -574,222 +565,64 @@ def parts_db_query(
             "ProductSubGroup",
         ]
 
-    props_array = ", ".join([f'"{cs_escape(p)}"' for p in return_properties])
-
-    filter_code = ""
     if filter_property and filter_value:
         if not _CS_IDENTIFIER.match(filter_property):
             return _identifier_error(filter_property, "filter_property")
-        filter_code = f'''
-                    .Where(p => Convert.ToString(p.{filter_property}).Contains("{cs_escape(filter_value)}"))'''
 
-    script = f"""using System;
-using System.IO;
-using System.Linq;
-using System.Reflection;
-using System.Collections.Generic;
-using Eplan.EplApi.MasterData;
-using Eplan.EplApi.Scripting;
+    blocked = _parts_db_guard(allow_unverified_db)
+    if blocked:
+        return blocked
 
-public class PartsQuery_{uuid.uuid4().hex[:6]}
-{{
-    // Resolve a requested property name against an MDPart.
-    //
-    // The previous version did part.Properties.GetType().GetProperty(name) and
-    // silently emitted "" when that returned null. It ALWAYS returned null for
-    // the tool's own defaults: "PartNr" and "Description1" are not members of
-    // MDPartsDatabaseItemPropertyList at all. PartNr/ProductGroup/
-    // ProductSubGroup/GenericProductGroup live on the MDPart itself, and the
-    // descriptive fields are ARTICLE_*-prefixed on the property list. Verified
-    // live on 2027.0.1: the old shape returned a list of EMPTY dicts with
-    // success:true.
-    //
-    // Also note GetProperty by bare name is unsafe on these types - MDPart
-    // declares "Properties" twice (MDPartsDatabaseItemPropertyList and
-    // PropertiesAndHandleObjectPropertyList) and ARTICLE_PARTNR has both a
-    // plain and an indexed form, so a naive lookup throws
-    // AmbiguousMatchException. Hence the friendly-name map plus a
-    // DeclaredOnly/Type.EmptyTypes walk for anything not in it.
-    static readonly Dictionary<string, string> FriendlyToArticle = BuildFriendlyMap();
-
-    static Dictionary<string, string> BuildFriendlyMap()
-    {{
-        // No index initializers in this literal on purpose - separate
-        // statements keep it readable next to the rest of the generated code.
-        var m = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        m["Description1"] = "ARTICLE_DESCR1";
-        m["Description2"] = "ARTICLE_DESCR2";
-        m["Description3"] = "ARTICLE_DESCR3";
-        m["Manufacturer"] = "ARTICLE_MANUFACTURER";
-        m["Supplier"] = "ARTICLE_SUPPLIER";
-        m["OrderNr"] = "ARTICLE_ORDERNR";
-        m["TypeNr"] = "ARTICLE_TYPENR";
-        return m;
-    }}
-
-    static PropertyInfo FindUnambiguous(Type t, string name)
-    {{
-        BindingFlags bf = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
-        Type cur = t;
-        while (cur != null)
-        {{
-            PropertyInfo pi = null;
-            try {{ pi = cur.GetProperty(name, bf, null, null, Type.EmptyTypes, null); }} catch {{ }}
-            if (pi != null && pi.CanRead) return pi;
-            cur = cur.BaseType;
-        }}
-        return null;
-    }}
-
-    static string ReadPartProperty(MDPart part, string propName)
-    {{
-        // 1. A direct member of MDPart (PartNr, ProductGroup, ...).
-        PropertyInfo direct = FindUnambiguous(typeof(MDPart), propName);
-        if (direct != null)
-        {{
-            object v = direct.GetValue(part, null);
-            return v == null ? "" : v.ToString();
-        }}
-
-        // 2. A property-list field, either by its ARTICLE_* name or via a
-        //    friendly alias the caller is more likely to type.
-        string articleName = propName;
-        if (FriendlyToArticle.ContainsKey(propName)) articleName = FriendlyToArticle[propName];
-
-        var pl = part.Properties;   // statically typed: no ambiguity here
-        PropertyInfo listProp = FindUnambiguous(pl.GetType(), articleName);
-        if (listProp != null)
-        {{
-            object v = listProp.GetValue(pl, null);
-            return v == null ? "" : v.ToString();
-        }}
-
-        throw new MissingMemberException(
-            "No property '" + propName + "' on MDPart or its property list " +
-            "(tried '" + articleName + "'). Descriptive fields are ARTICLE_*-" +
-            "prefixed; PartNr/ProductGroup/ProductSubGroup/GenericProductGroup " +
-            "are members of MDPart itself.");
-    }}
-
-    [Start]
-    public void Run()
-    {{
-        var results = new Dictionary<string, object>();
-        var partsList = new List<Dictionary<string, object>>();
-
-        try
-        {{
-            var mdParts = new MDPartsManagement();
-            using (var db = mdParts.OpenDatabase())
-            {{
-                var parts = db.Parts{filter_code}
-                    .Take({limit})
-                    .ToList();
-
-                string[] propsToGet = new string[] {{ {props_array} }};
-
-                foreach (var part in parts)
-                {{
-                    var partDict = new Dictionary<string, object>();
-                    foreach (var propName in propsToGet)
-                    {{
-                        try
-                        {{
-                            partDict[propName] = ReadPartProperty(part, propName);
-                        }}
-                        catch (Exception exProp)
-                        {{
-                            // Say WHY a property is missing instead of emitting
-                            // "". A silent empty string is how this tool used to
-                            // return a list of empty dicts and still report
-                            // success:true.
-                            partDict[propName] = "<error: " + exProp.GetType().Name + ">";
-                        }}
-                    }}
-                    partsList.Add(partDict);
-                }}
-
-                results["success"] = true;
-                results["count"] = partsList.Count;
-                results["parts"] = partsList;
-            }}
-        }}
-        catch (Exception ex)
-        {{
-            results["success"] = false;
-            results["error"] = ex.Message;
-        }}
-
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(results, Newtonsoft.Json.Formatting.Indented);
-        File.WriteAllText(@"{{{{RESULT_PATH}}}}", json);
-    }}
-}}
-"""
-    return _execute_script(script)
+    from . import parts_db_reflect
+    return _execute_script(parts_db_reflect.query_script(
+        filter_property, filter_value, return_properties, limit))
 
 
-def parts_db_count(filter_property: str = None, filter_value: str = None) -> dict:
+def parts_db_count(filter_property: str = None, filter_value: str = None,
+                   allow_unverified_db: bool = False) -> dict:
     """
     Count parts in the EPLAN parts database.
 
     Args:
-        filter_property: Property to filter on
-        filter_value: Value to match
+        filter_property: Property to filter on (a member of MDPart, e.g. "PartNr")
+        filter_value: Value to match (substring, case-sensitive)
+        allow_unverified_db: Before the database is opened, the configured
+            parts database and its provider are checked WITHOUT opening it. An
+            Access database (.mdb/.accdb) without a 64-bit Microsoft Access
+            Database Engine (ACE OLEDB 12.0/16.0) is always refused
+            (errorType PARTS_DB_UNAVAILABLE) - EPLAN would show a modal dialog
+            and block. If the check cannot decide (PARTS_DB_UNVERIFIED), True
+            tries anyway. Default False.
 
     Returns:
         dict with count
     """
-    filter_code = ""
     if filter_property and filter_value:
         if not _CS_IDENTIFIER.match(filter_property):
             return _identifier_error(filter_property, "filter_property")
-        filter_code = f'.Where(p => Convert.ToString(p.{filter_property}).Contains("{cs_escape(filter_value)}"))'
 
-    script = f"""using System;
-using System.IO;
-using System.Linq;
-using System.Collections.Generic;
-using Eplan.EplApi.MasterData;
-using Eplan.EplApi.Scripting;
+    blocked = _parts_db_guard(allow_unverified_db)
+    if blocked:
+        return blocked
 
-public class PartsCount_{uuid.uuid4().hex[:6]}
-{{
-    [Start]
-    public void Run()
-    {{
-        var results = new Dictionary<string, object>();
-
-        try
-        {{
-            var mdParts = new MDPartsManagement();
-            using (var db = mdParts.OpenDatabase())
-            {{
-                int count = db.Parts{filter_code}.Count();
-                results["success"] = true;
-                results["count"] = count;
-            }}
-        }}
-        catch (Exception ex)
-        {{
-            results["success"] = false;
-            results["error"] = ex.Message;
-        }}
-
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(results);
-        File.WriteAllText(@"{{{{RESULT_PATH}}}}", json);
-    }}
-}}
-"""
-    return _execute_script(script)
+    from . import parts_db_reflect
+    return _execute_script(parts_db_reflect.count_script(filter_property, filter_value))
 
 
-def parts_db_get_part(part_number: str) -> dict:
+def parts_db_get_part(part_number: str, allow_unverified_db: bool = False) -> dict:
     """
     Get detailed information about a specific part.
 
     Args:
         part_number: The part number to look up. Matched EXACTLY against
             MDPart.PartNr; use parts_db_query for substring search.
+        allow_unverified_db: Before the database is opened, the configured
+            parts database and its provider are checked WITHOUT opening it. An
+            Access database (.mdb/.accdb) without a 64-bit Microsoft Access
+            Database Engine (ACE OLEDB 12.0/16.0) is always refused
+            (errorType PARTS_DB_UNAVAILABLE) - EPLAN would show a modal dialog
+            and block. If the check cannot decide (PARTS_DB_UNVERIFIED), True
+            tries anyway. Default False.
 
     Returns:
         dict with "found" and, when found, "part" carrying PartNr, the three
@@ -810,307 +643,58 @@ def parts_db_get_part(part_number: str) -> dict:
         `part.ProductTopGroup`, which does not exist, so the generated script
         failed to compile (CS1061) and the tool could only ever return
         "Timeout waiting for script results" - a compile error surfaces here as
-        a timeout, never as a compiler message.
+        a timeout, never as a compiler message. The MasterData types are
+        resolved by reflection, so the script also compiles on EPLAN 2.9.
     """
-    part_number_cs = cs_escape(part_number)
-    script = f'''using System;
-using System.IO;
-using System.Linq;
-using System.Collections.Generic;
-using Eplan.EplApi.MasterData;
-using Eplan.EplApi.Scripting;
+    blocked = _parts_db_guard(allow_unverified_db)
+    if blocked:
+        return blocked
 
-public class PartsGet_{uuid.uuid4().hex[:6]}
-{{
-    // Flatten any EPLAN property value to a plain string.
-    //
-    // Load-bearing: what goes into the results dictionary is serialised by
-    // Newtonsoft at the end of the script. A live EPLAN object placed in there
-    // sends the serialiser walking a native object graph and the script never
-    // returns - which reaches the caller as a bare timeout-waiting-for-results
-    // message, with nothing in EPLAN's own message log to explain it. So:
-    // convert FIRST, serialise second.
-    static string Str(object value)
-    {{
-        if (value == null) return "";
-        try {{ return value.ToString() ?? ""; }}
-        catch {{ return ""; }}
-    }}
-
-    [Start]
-    public void Run()
-    {{
-        var results = new Dictionary<string, object>();
-
-        try
-        {{
-            var mdParts = new MDPartsManagement();
-            using (var db = mdParts.OpenDatabase())
-            {{
-                var part = db.Parts.FirstOrDefault(p => p.PartNr == "{part_number_cs}");
-
-                if (part != null)
-                {{
-                    var props = part.Properties;
-                    var partDict = new Dictionary<string, object>();
-                    // Every value is flattened to a STRING before it goes in.
-                    //
-                    // props.ARTICLE_* returns an MDPropertyValue - a live EPLAN
-                    // object, not a string. `?? ""` kept it as an object, and
-                    // JsonConvert.SerializeObject then tried to walk that native
-                    // object graph at the end of the script. The script never
-                    // finished, so no result file was written and the caller saw
-                    // "Timeout waiting for script results" with no compiler error
-                    // anywhere to explain it. Measured on 2027.0.1: the parts DB
-                    // here holds 150 parts and the lookup itself takes 1ms, so
-                    // the timeout was never about size.
-                    partDict["PartNr"] = Str(props.ARTICLE_PARTNR);
-                    partDict["Description1"] = Str(props.ARTICLE_DESCR1);
-                    partDict["Description2"] = Str(props.ARTICLE_DESCR2);
-                    partDict["Description3"] = Str(props.ARTICLE_DESCR3);
-                    partDict["Manufacturer"] = Str(props.ARTICLE_MANUFACTURER);
-                    partDict["Supplier"] = Str(props.ARTICLE_SUPPLIER);
-                    partDict["OrderNr"] = Str(props.ARTICLE_ORDERNR);
-                    partDict["ProductGroup"] = part.ProductGroup.ToString();
-                    partDict["ProductSubGroup"] = part.ProductSubGroup.ToString();
-                    // MDPart has NO "ProductTopGroup" member. The property that
-                    // holds a ProductTopGroup value is called
-                    // GenericProductGroup - confirmed by reflecting over MDPart
-                    // on 2027.0.1. The old name made the script fail to compile
-                    // with CS1061, which surfaced as the same silent timeout.
-                    partDict["GenericProductGroup"] = part.GenericProductGroup.ToString();
-
-                    // Every FILLED property of the record, by its raw name
-                    // (ARTICLE_NOTE, ARTICLE_VOLTAGE, ARTICLE_PLCISCPU,
-                    // ARTICLE_PLCSTATIONTYPE, ARTICLE_PRESSURE_FULL ...). This
-                    // is where a valve says "5/2 monostable" (in the note),
-                    // where a CPU says it is one, where a transmitter carries
-                    // its range. Read by reflection so a new EPLAN version's
-                    // extra fields show up without a code change; every value
-                    // is flattened to a string (see Str above).
-                    var filled = new Dictionary<string, object>();
-                    foreach (var pi in props.GetType().GetProperties())
-                    {{
-                        if (pi.GetIndexParameters().Length > 0) continue;
-                        string pn = pi.Name;
-                        if (!(pn.StartsWith("ARTICLE_") || pn.StartsWith("PART_"))) continue;
-                        try
-                        {{
-                            object v = pi.GetValue(props, null);
-                            if (v == null) continue;
-                            bool empty = false;
-                            try {{ var ie = v.GetType().GetProperty("IsEmpty", Type.EmptyTypes); if (ie != null) empty = (bool)ie.GetValue(v, null); }} catch {{ }}
-                            if (empty) continue;
-                            string sv = Str(v);
-                            if (sv == "") continue;
-                            filled[pn] = sv;
-                        }}
-                        catch {{ }}
-                    }}
-                    partDict["Properties"] = filled;
-
-                    // Function templates: what the part becomes when placed
-                    // (PLC card channels, terminal levels, coil + contacts).
-                    var templates = new List<Dictionary<string, object>>();
-                    try
-                    {{
-                        var ftp = part.GetType().GetProperty("FunctionTemplatePositions", Type.EmptyTypes);
-                        object fts = ftp == null ? null : ftp.GetValue(part, null);
-                        if (fts != null)
-                        {{
-                            foreach (object t in (System.Collections.IEnumerable)fts)
-                            {{
-                                if (t == null) continue;
-                                // MDFunctionTemplatePosition / MDPlcTemplatePosition
-                                // expose the useful data as TYPED members, not
-                                // through Properties (which only lists the
-                                // bus-interface odds and ends). Read the typed
-                                // members by name; a member a template kind
-                                // lacks is simply skipped.
-                                var td = new Dictionary<string, object>();
-                                td["Kind"] = t.GetType().Name;
-                                string[] tmembers = new string[] {{
-                                    "FunctionDefinitionCategory", "FunctionDefinitionGroup",
-                                    "FunctionDefinitionId", "ConnectionPointDesignation",
-                                    "ConnectionPointDescription", "ChannelDesignation",
-                                    "SignalRange", "BusSystemKind", "PlcBusInterfaceName",
-                                    "PlugDeviceTag", "PlcSubdeviceIndex", "TemplateGroup",
-                                    "AdditionalDescription", "Symbol", "SymbolMacro",
-                                    "ConnectionPointCrossSection", "IsRelevantToSafety",
-                                    "IsIntrinsicallySafe", "FunctionDefinition", "Description" }};
-                                foreach (string mn in tmembers)
-                                {{
-                                    try
-                                    {{
-                                        var mpi = t.GetType().GetProperty(mn, Type.EmptyTypes);
-                                        if (mpi == null) continue;
-                                        object v = mpi.GetValue(t, null);
-                                        if (v == null) continue;
-                                        string sv = Str(v);
-                                        if (sv == "" || sv.StartsWith("Eplan.")) continue;
-                                        td[mn] = sv;
-                                    }}
-                                    catch {{ }}
-                                }}
-                                try
-                                {{
-                                    var tpp = t.GetType().GetProperty("Properties", Type.EmptyTypes);
-                                    object tprops = tpp == null ? null : tpp.GetValue(t, null);
-                                    if (tprops != null)
-                                        foreach (var pi in tprops.GetType().GetProperties())
-                                        {{
-                                            if (pi.GetIndexParameters().Length > 0 || !pi.Name.StartsWith("FUNC")) continue;
-                                            try
-                                            {{
-                                                object v = pi.GetValue(tprops, null);
-                                                if (v == null) continue;
-                                                bool empty = false;
-                                                try {{ var ie = v.GetType().GetProperty("IsEmpty", Type.EmptyTypes); if (ie != null) empty = (bool)ie.GetValue(v, null); }} catch {{ }}
-                                                if (empty) continue;
-                                                string sv = Str(v);
-                                                if (sv == "" || sv.StartsWith("Eplan.")) continue;
-                                                td[pi.Name] = sv;
-                                            }}
-                                            catch {{ }}
-                                        }}
-                                }}
-                                catch {{ }}
-                                templates.Add(td);
-                            }}
-                        }}
-                    }}
-                    catch (Exception tex) {{ partDict["FunctionTemplatesError"] = tex.Message; }}
-                    partDict["FunctionTemplates"] = templates;
-
-                    results["success"] = true;
-                    results["found"] = true;
-                    results["part"] = partDict;
-                }}
-                else
-                {{
-                    results["success"] = true;
-                    results["found"] = false;
-                }}
-            }}
-        }}
-        catch (Exception ex)
-        {{
-            results["success"] = false;
-            results["error"] = ex.Message;
-        }}
-
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(results, Newtonsoft.Json.Formatting.Indented);
-        File.WriteAllText(@"{{{{RESULT_PATH}}}}", json);
-    }}
-}}
-'''
-    return _execute_script(script)
+    from . import parts_db_reflect
+    return _execute_script(parts_db_reflect.get_part_script(part_number, details=True))
 
 
-def parts_db_create(part_number: str, properties: dict = None) -> dict:
+def parts_db_create(part_number: str, properties: dict = None,
+                    allow_unverified_db: bool = False) -> dict:
     """
     Create a new part in the parts database and optionally set properties.
 
     Uses MDPartsDatabase.AddPart (verified in the P8 docs; throws if the
     part already exists — this function reports that as an error instead of
-    silently updating; use parts_db_update for existing parts).
+    silently updating; use parts_db_update for existing parts). Called by
+    reflection, so the script also compiles on EPLAN 2.9.
 
     Args:
         part_number: Part number of the new part (must not exist yet)
         properties: Optional dict of raw parts-DB property names to string
             values, e.g. {"ARTICLE_MANUFACTURER": "Siemens",
             "ARTICLE_DESCR1": "Circuit breaker"}
+        allow_unverified_db: Before the database is opened, the configured
+            parts database and its provider are checked WITHOUT opening it. An
+            Access database (.mdb/.accdb) without a 64-bit Microsoft Access
+            Database Engine (ACE OLEDB 12.0/16.0) is always refused
+            (errorType PARTS_DB_UNAVAILABLE) - EPLAN would show a modal dialog
+            and block. If the check cannot decide (PARTS_DB_UNVERIFIED), True
+            tries anyway. Default False.
 
     Returns:
         dict with success status and the properties that were set
     """
-    part_number_cs = cs_escape(part_number)
+    blocked = _parts_db_guard(allow_unverified_db)
+    if blocked:
+        return blocked
+
     # Property names/values go into parallel C# string arrays (each element
     # cs_escape'd) and are applied at runtime via reflection with a single
     # loop variable - never minted into C# identifiers, so an arbitrary
     # property name cannot break or inject into the script.
     items = [(_resolve_prop_name(n), v) for n, v in (properties or {}).items()]
-    names_array = ", ".join(f'"{cs_escape(name)}"' for name, _ in items)
-    values_array = ", ".join(f'"{cs_escape(value)}"' for _, value in items)
-
-    script = f'''using System;
-using System.IO;
-using System.Linq;
-using System.Reflection;
-using System.Collections.Generic;
-using Eplan.EplApi.MasterData;
-using Eplan.EplApi.Scripting;
-
-public class PartsCreate_{uuid.uuid4().hex[:6]}
-{{
-{_PARTS_WRITE_HELPER_CS}
-    [Start]
-    public void Run()
-    {{
-        var results = new Dictionary<string, object>();
-        var setProps = new List<string>();
-        var failedProps = new List<string>();
-        string[] propNames = new string[] {{ {names_array} }};
-        string[] propValues = new string[] {{ {values_array} }};
-
-        try
-        {{
-            var mdParts = new MDPartsManagement();
-            using (var db = mdParts.OpenDatabase())
-            {{
-                var existing = db.Parts.FirstOrDefault(p => p.PartNr == "{part_number_cs}");
-                if (existing != null)
-                {{
-                    results["success"] = false;
-                    results["error"] = "Part already exists: {part_number_cs} (use parts_db_update)";
-                }}
-                else
-                {{
-                    var part = db.AddPart("{part_number_cs}");
-                    for (int i = 0; i < propNames.Length; i++)
-                    {{
-                        try
-                        {{
-                            string why = WriteProp(part.Properties, propNames[i], propValues[i]);
-                            if (why == null)
-                            {{
-                                setProps.Add(propNames[i]);
-                            }}
-                            else
-                            {{
-                                failedProps.Add(propNames[i] + ": " + why);
-                            }}
-                        }}
-                        catch (Exception ep)
-                        {{
-                            // Say WHY, like the read path does. A bare name in
-                            // propertiesFailed is how every property silently
-                            // failing still looked like a partial success.
-                            failedProps.Add(propNames[i] + ": " + ep.Message);
-                        }}
-                    }}
-                    results["success"] = true;
-                    results["created"] = "{part_number_cs}";
-                    results["propertiesSet"] = setProps;
-                    if (failedProps.Count > 0) results["propertiesFailed"] = failedProps;
-                }}
-            }}
-        }}
-        catch (Exception ex)
-        {{
-            results["success"] = false;
-            results["error"] = ex.Message;
-        }}
-
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(results, Newtonsoft.Json.Formatting.Indented);
-        File.WriteAllText(@"{{{{RESULT_PATH}}}}", json);
-    }}
-}}
-'''
-    return _execute_script(script)
+    from . import parts_db_reflect
+    return _execute_script(parts_db_reflect.create_script(part_number, items))
 
 
-def parts_db_update(part_number: str, property_name: str, property_value: str) -> dict:
+def parts_db_update(part_number: str, property_name: str, property_value: str,
+                    allow_unverified_db: bool = False) -> dict:
     """
     Update a property on a part in the database.
 
@@ -1118,120 +702,51 @@ def parts_db_update(part_number: str, property_name: str, property_value: str) -
         part_number: The part number to update
         property_name: Property to update (e.g., "ARTICLE_DESCR1")
         property_value: New value
+        allow_unverified_db: Before the database is opened, the configured
+            parts database and its provider are checked WITHOUT opening it. An
+            Access database (.mdb/.accdb) without a 64-bit Microsoft Access
+            Database Engine (ACE OLEDB 12.0/16.0) is always refused
+            (errorType PARTS_DB_UNAVAILABLE) - EPLAN would show a modal dialog
+            and block. If the check cannot decide (PARTS_DB_UNVERIFIED), True
+            tries anyway. Default False.
 
     Returns:
         dict with success status
     """
-    part_number_cs = cs_escape(part_number)
-    property_name_cs = cs_escape(_resolve_prop_name(property_name))
-    property_value_cs = cs_escape(property_value)
-    script = f'''using System;
-using System.IO;
-using System.Linq;
-using System.Reflection;
-using System.Collections.Generic;
-using Eplan.EplApi.MasterData;
-using Eplan.EplApi.Scripting;
+    blocked = _parts_db_guard(allow_unverified_db)
+    if blocked:
+        return blocked
 
-public class PartsUpdate_{uuid.uuid4().hex[:6]}
-{{
-{_PARTS_WRITE_HELPER_CS}
-    [Start]
-    public void Run()
-    {{
-        var results = new Dictionary<string, object>();
-
-        try
-        {{
-            var mdParts = new MDPartsManagement();
-            using (var db = mdParts.OpenDatabase())
-            {{
-                var part = db.Parts.FirstOrDefault(p => p.PartNr == "{part_number_cs}");
-
-                if (part != null)
-                {{
-                    string why = WriteProp(part.Properties, "{property_name_cs}", "{property_value_cs}");
-                    if (why == null)
-                    {{
-                        // Read it straight back, so a caller never has to
-                        // trust that the write landed.
-                        PropertyInfo back = FindWritable(part.Properties.GetType(), "{property_name_cs}");
-                        object v = back == null ? null : back.GetValue(part.Properties, null);
-                        results["success"] = true;
-                        results["updated"] = true;
-                        results["value"] = v == null ? "" : v.ToString();
-                    }}
-                    else
-                    {{
-                        results["success"] = false;
-                        results["error"] = "{property_name_cs}: " + why;
-                    }}
-                }}
-                else
-                {{
-                    results["success"] = false;
-                    results["error"] = "Part not found: {part_number_cs}";
-                }}
-            }}
-        }}
-        catch (Exception ex)
-        {{
-            results["success"] = false;
-            results["error"] = ex.Message;
-        }}
-
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(results);
-        File.WriteAllText(@"{{{{RESULT_PATH}}}}", json);
-    }}
-}}
-'''
-    return _execute_script(script)
+    from . import parts_db_reflect
+    return _execute_script(parts_db_reflect.update_script(
+        part_number, _resolve_prop_name(property_name), property_value))
 
 
-def parts_db_list_product_groups() -> dict:
+def parts_db_list_product_groups(allow_unverified_db: bool = False) -> dict:
     """
     List all product groups and subgroups in the parts database.
+
+    The MDPartsDatabaseItem enums are resolved by reflection, so the script
+    also compiles on EPLAN 2.9.
+
+    Args:
+        allow_unverified_db: Before the database is opened, the configured
+            parts database and its provider are checked WITHOUT opening it. An
+            Access database (.mdb/.accdb) without a 64-bit Microsoft Access
+            Database Engine (ACE OLEDB 12.0/16.0) is always refused
+            (errorType PARTS_DB_UNAVAILABLE) - EPLAN would show a modal dialog
+            and block. If the check cannot decide (PARTS_DB_UNVERIFIED), True
+            tries anyway. Default False.
 
     Returns:
         dict with product groups
     """
-    script = f"""using System;
-using System.IO;
-using System.Linq;
-using System.Collections.Generic;
-using Eplan.EplApi.MasterData;
-using Eplan.EplApi.Scripting;
+    blocked = _parts_db_guard(allow_unverified_db)
+    if blocked:
+        return blocked
 
-public class PartsGroups_{uuid.uuid4().hex[:6]}
-{{
-    [Start]
-    public void Run()
-    {{
-        var results = new Dictionary<string, object>();
-
-        try
-        {{
-            var groups = Enum.GetNames(typeof(MDPartsDatabaseItem.Enums.ProductGroup)).ToList();
-            var subGroups = Enum.GetNames(typeof(MDPartsDatabaseItem.Enums.ProductSubGroup)).ToList();
-            var topGroups = Enum.GetNames(typeof(MDPartsDatabaseItem.Enums.ProductTopGroup)).ToList();
-
-            results["success"] = true;
-            results["productGroups"] = groups;
-            results["productSubGroups"] = subGroups;
-            results["productTopGroups"] = topGroups;
-        }}
-        catch (Exception ex)
-        {{
-            results["success"] = false;
-            results["error"] = ex.Message;
-        }}
-
-        string json = Newtonsoft.Json.JsonConvert.SerializeObject(results, Newtonsoft.Json.Formatting.Indented);
-        File.WriteAllText(@"{{{{RESULT_PATH}}}}", json);
-    }}
-}}
-"""
-    return _execute_script(script)
+    from . import parts_db_reflect
+    return _execute_script(parts_db_reflect.product_groups_script())
 
 
 # =============================================================================

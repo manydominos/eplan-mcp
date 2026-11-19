@@ -1,14 +1,14 @@
 """
-The live article writers must never open a parts database EPLAN cannot open.
+The parts_db_* tools and the live article writers must never open a parts
+database EPLAN cannot open.
 
 Field case (EPLAN 2.9 64-bit, no 64-bit Office/ACE): OpenDatabase() made EPLAN
 show the modal "...ESS_part001.mdb database cannot be opened. Microsoft Office
-64 bits is required ..." and blocked. live_set_function_properties
-(replace_article), live_add_function_articles and live_remove_function_articles
-therefore run parts_db_reflect's preflight first; it never opens the database.
-Offline: no EPLAN; the preflight script's answer is simulated.
-
-The parts_db_* tools themselves are upstream's and unchanged.
+64 bits is required ..." and blocked. Every parts_db_* tool,
+live_set_function_properties (replace_article), live_add_function_articles and
+live_remove_function_articles therefore run parts_db_reflect's preflight
+first; it never opens the database. Offline: no EPLAN; the preflight script's
+answer is simulated.
 """
 
 import pytest
@@ -57,6 +57,12 @@ def eplan(monkeypatch):
 ART = {"from": "SIE.6ES7155-6BA00-0CN0", "to": "SIE.6ES7155-6BA01-0CN0"}
 
 ALL_PATHS = [
+    ("query", lambda **k: scripted.parts_db_query(limit=5, **k)),
+    ("count", lambda **k: scripted.parts_db_count(**k)),
+    ("tool_get_part", lambda **k: scripted.parts_db_get_part("SIE.6ES7131-6BF01-0BA0", **k)),
+    ("groups", lambda **k: scripted.parts_db_list_product_groups(**k)),
+    ("create", lambda **k: scripted.parts_db_create("PN-1", {"ARTICLE_DESCR1": "x"}, **k)),
+    ("update", lambda **k: scripted.parts_db_update("PN-1", "ARTICLE_DESCR1", "x", **k)),
     ("get_part", lambda **k: parts_db_reflect.get_part("SIE.6ES7131-6BF01-0BA0", **k)),
     ("replace_article", lambda **k: live_props.live_set_function_properties(
         handle="h", replace_article=ART, allow_real_project=True, **k)),
@@ -216,10 +222,48 @@ def test_preflight_has_unique_class_and_portable_json():
     assert "Newtonsoft" not in out and "_McpJson(results)" in out
 
 
-def test_upstream_parts_db_tools_are_unchanged():
-    """The guard is only for the live writers; the parts_db_* tools keep their signatures."""
+PARTS_DB_TOOLS = ("parts_db_query", "parts_db_count", "parts_db_get_part",
+                  "parts_db_create", "parts_db_update", "parts_db_list_product_groups")
+
+
+def test_parts_db_tools_only_gain_an_optional_allow_unverified_db():
+    """Every upstream parameter stays; the one addition is optional, default False."""
     import inspect
-    for f in (scripted.parts_db_query, scripted.parts_db_count, scripted.parts_db_get_part,
-              scripted.parts_db_create, scripted.parts_db_update,
-              scripted.parts_db_list_product_groups):
-        assert "allow_unverified_db" not in inspect.signature(f).parameters, f.__name__
+    upstream = {
+        "parts_db_query": ["filter_property", "filter_value", "return_properties", "limit"],
+        "parts_db_count": ["filter_property", "filter_value"],
+        "parts_db_get_part": ["part_number"],
+        "parts_db_create": ["part_number", "properties"],
+        "parts_db_update": ["part_number", "property_name", "property_value"],
+        "parts_db_list_product_groups": [],
+    }
+    for name in PARTS_DB_TOOLS:
+        params = inspect.signature(getattr(scripted, name)).parameters
+        assert list(params) == upstream[name] + ["allow_unverified_db"], name
+        assert params["allow_unverified_db"].default is False, name
+        assert "allow_unverified_db" in getattr(scripted, name).__doc__, name
+
+
+def test_tool_get_part_refused_by_default_when_undecidable_and_allowed_on_request(eplan):
+    eplan["preflight"] = {"success": True, "results": {
+        "success": True, "databaseError": "Exception: PartsService not found", "aceProviders": _ace()}}
+    out = scripted.parts_db_query(limit=1)
+    assert out["errorType"] == "PARTS_DB_UNVERIFIED"
+    assert "allow_unverified_db" in out["hint"]
+    assert eplan["scripts"] == []
+    out = scripted.parts_db_query(limit=1, allow_unverified_db=True)
+    assert out["success"] is True and len(eplan["scripts"]) == 1
+
+
+def test_tools_and_live_writers_share_one_cached_verdict(eplan):
+    eplan["preflight"] = _preflight(aceProviders=_ace(available16=True))
+    scripted.parts_db_count()
+    scripted.parts_db_query(limit=1)
+    parts_db_reflect.article_in_db("X")
+    assert eplan["preflights"] == 1
+
+
+def test_bad_arguments_are_rejected_before_the_preflight(eplan):
+    assert scripted.parts_db_query(limit="x")["success"] is False
+    assert scripted.parts_db_count(filter_property="a b", filter_value="x")["success"] is False
+    assert eplan["preflights"] == 0 and eplan["scripts"] == []

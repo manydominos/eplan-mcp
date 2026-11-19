@@ -47,12 +47,12 @@ def test_parts_db_query_rejects_non_integer_limit(capture):
 def test_parts_db_query_coerces_numeric_string_limit(capture):
     result = scripted.parts_db_query(limit="25")
     assert result["success"] is True
-    assert ".Take(25)" in capture["script"]
+    assert "int limit = 25;" in capture["script"]  # reflection: no LINQ .Take
 
 
 def test_parts_db_query_default_limit_in_script(capture):
     scripted.parts_db_query()
-    assert ".Take(100)" in capture["script"]
+    assert "int limit = 100;" in capture["script"]
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +233,10 @@ def test_no_ambiguous_single_arg_getproperty(capture, name, call):
 
 def test_friendly_property_alias_resolved_for_update(capture):
     scripted.parts_db_update("PN-1", "Manufacturer", "BOSAQ")
-    assert '"ARTICLE_MANUFACTURER"' in capture["script"]
-    assert '"Manufacturer"' not in capture["script"]
+    # (the read helpers' FriendlyToArticle map also names "Manufacturer"; what
+    # matters is the name the write uses)
+    assert 'string propName = "ARTICLE_MANUFACTURER";' in capture["script"]
+    assert 'string propName = "Manufacturer";' not in capture["script"]
 
 
 def test_unknown_property_name_passes_through(capture):
@@ -257,11 +259,16 @@ def test_write_path_goes_through_mdpropertyvalue(capture, call):
     SetValue(propList, "a string"). The setter takes an MDPropertyValue, and
     MDPropertyValue has only a default constructor - the conversion that works
     in source is compile-time only - so a bare string is an ArgumentException,
-    caught and reported as a failed property. Both paths must construct one."""
+    caught and reported as a failed property. Both paths must construct one.
+    By reflection (EPLAN 2.9 has no MasterData at compile time): the value
+    type comes from the property, MDPropertyValue by name as the fallback."""
     call()
     script = capture["script"]
-    assert "new MDPropertyValue()" in script
-    assert "pv.Set(value)" in script
+    assert "new MDPropertyValue()" not in script
+    assert "Activator.CreateInstance(pvType)" in script
+    assert 'FindMdType("Eplan.EplApi.MasterData.MDPropertyValue")' in script
+    assert 'GetMethod("Set", new Type[] { typeof(string) })' in script
+    assert "set.Invoke(pv, new object[] { value })" in script
     assert "WriteProp(" in script
     # And the lookup must pin the non-indexed overload, or every property
     # throws AmbiguousMatchException before the write is even attempted.
@@ -359,8 +366,8 @@ def test_get_part_uses_generic_product_group(capture):
     error, another silent timeout."""
     scripted.parts_db_get_part("PN-1")
     script = capture["script"]
-    assert "part.GenericProductGroup" in script
-    assert "part.ProductTopGroup" not in script
+    assert '"GenericProductGroup"' in script  # read by reflection, by name
+    assert "ProductTopGroup" not in script.replace("Enums+ProductTopGroup", "")
 
 
 def test_cs0105_noise_does_not_crowd_out_the_real_error(fake_eplan, monkeypatch):
